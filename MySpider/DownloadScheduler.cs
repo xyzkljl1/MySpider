@@ -50,6 +50,9 @@ namespace MySpider
                 return;
             }
 
+            Console.WriteLine($"[Scheduler] Waiting 10 minutes before the first DLSiteHelperServer request; expected start: {DateTimeOffset.Now.AddMinutes(10):yyyy-MM-dd HH:mm:ss zzz}.");
+            await Task.Delay(TimeSpan.FromMinutes(10));
+
             while (true)
             {
                 try
