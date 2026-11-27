@@ -3,6 +3,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
 using System.IO;
+using System.Globalization;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -82,6 +83,7 @@ namespace asmr.one
         }
         public bool r = false;
         public int source_id = 0;
+        public DateOnly create_date;
         public string RJ = "";
         public string title = "";
         public int group = 0;//社团(maker/group/circle)的id
@@ -149,11 +151,11 @@ namespace asmr.one
         private int download_interval = 1000 * 30 * 60;//每半小时尝试一次下载
         private bool auto_start = false;//true:分批向IDM发送任务并立刻开始下载任务 false:一次向IDM发送所有任务，不立刻开始下载(等待IDM的每日自动队列下载)
         private int test_id = -1;
-        private int last_source_id = 0;
+        private DateOnly last_create_date = DateOnly.MinValue;
         private HashSet<string> excludedWorkIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool hasExcludedWorkIds = false;
         private string cursorPath = "";
-        private int cursor = 0;
+        private DateOnly cursor = DateOnly.MinValue;
         public string Name => "ASMR.ONE";
         public TimeSpan UpdateInterval => TimeSpan.FromDays(14);
         internal bool IsTestWork(int sourceId) => test_id == sourceId;
@@ -245,15 +247,15 @@ namespace asmr.one
                 if (File.Exists(cursorPath))
                 {
                     var cursorText = File.ReadAllText(cursorPath).Trim();
-                    if (!int.TryParse(cursorText, out cursor) || cursor < 0)
+                    if (!DateOnly.TryParseExact(cursorText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out cursor))
                         throw new InvalidOperationException("ASMR.ONE cursor.txt is invalid.");
-                    Console.WriteLine($"[ASMR.ONE] Loaded cursor: {cursor}");
+                    Console.WriteLine($"[ASMR.ONE] Loaded cursor: {cursor:yyyy-MM-dd}");
                 }
                 else
                 {
                     Console.WriteLine("[ASMR.ONE] No saved cursor; scanning from the beginning.");
                 }
-                last_source_id = cursor;
+                last_create_date = cursor;
 
                 if (!Directory.Exists(TmpDir))
                     Directory.CreateDirectory(TmpDir);
@@ -295,23 +297,23 @@ namespace asmr.one
         public IEnumerable<BaseWork> GetDownloadCandidates()
         {
             return works.Values
-                .Where(work => work.source_id > cursor && !work.source_unavailable)
+                .Where(work => work.create_date >= cursor && !work.source_unavailable)
                 .Cast<BaseWork>()
                 .ToList();
         }
 
         private void AdvanceCursor()
         {
-            if (!hasExcludedWorkIds || last_source_id <= cursor || cursorPath == "")
+            if (!hasExcludedWorkIds || last_create_date <= cursor || cursorPath == "")
                 return;
 
-            var firstPendingSourceId = works.Values
-                .Where(work => work.source_id > cursor)
+            // 游标当天仍需扫描，不能越过同一天尚未解决的作品。
+            var newCursor = works.Values
+                .Where(work => work.create_date >= cursor)
                 .Where(work => !work.cursor_resolved && !excludedWorkIds.Contains(work.RJ))
-                .Select(work => work.source_id)
-                .DefaultIfEmpty(last_source_id + 1)
+                .Select(work => work.create_date)
+                .DefaultIfEmpty(last_create_date)
                 .Min();
-            var newCursor = Math.Min(last_source_id, firstPendingSourceId - 1);
             if (newCursor <= cursor)
                 return;
 
@@ -321,10 +323,10 @@ namespace asmr.one
             {
                 File.WriteAllText(
                     temporaryCursorPath,
-                    newCursor.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    newCursor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                 File.Move(temporaryCursorPath, cursorPath, true);
                 cursor = newCursor;
-                Console.WriteLine($"[ASMR.ONE] Cursor advanced: {oldCursor}->{newCursor}");
+                Console.WriteLine($"[ASMR.ONE] Cursor advanced: {oldCursor:yyyy-MM-dd}->{newCursor:yyyy-MM-dd}");
             }
             catch (Exception ex)
             {
@@ -1038,7 +1040,7 @@ namespace asmr.one
             {
                 Console.WriteLine("Start Fetch Work List");
                 //seed不知道是什么,subtitle=1是带字幕，subtitle=0包含subtitle=1,page从1开始而非0
-                string base_url = "https://api.asmr.one/api/works?order=id&sort=desc&page={0}&seed=35&subtitle=0";
+                string base_url = "https://api.asmr.one/api/works?order=create_date&sort=desc&page={0}&seed=35&subtitle=0";
                 var first_page = await GetJson(string.Format(base_url, 1))!;
                 if (first_page is null)
                     return;
@@ -1046,7 +1048,7 @@ namespace asmr.one
                 var page_size = first_page.Value<JObject>("pagination")!.Value<Int32>("pageSize");
                 var new_works = new List<KeyValuePair<int, Work>>();
                 var source_ids_by_rj = works_by_rj.ToDictionary(pair => pair.Key, pair => pair.Value.source_id, StringComparer.OrdinalIgnoreCase);
-                var new_last_source_id = last_source_id;
+                var new_last_create_date = last_create_date;
                 var stop_fetching = false;
                 for (int p = 0; p * page_size < total_count; p++)//变量p从0开始,页数为p+1
                 {
@@ -1061,12 +1063,14 @@ namespace asmr.one
                     {
                         var work_object = item.ToObject<JObject>()!;
                         var id = work_object.Value<Int32>("id");
-                        if (test_id <= 0 && id <= last_source_id)
+                        var create_date = DateOnly.ParseExact(work_object.Value<string>("create_date")!, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                        if (test_id <= 0 && create_date < cursor)
                         {
                             stop_fetching = true;
                             break;
                         }
-                        new_last_source_id = Math.Max(new_last_source_id, id);
+                        if (create_date > new_last_create_date)
+                            new_last_create_date = create_date;
                         var type = work_object.Value<string>("source_type");
                         if (type != "DLSITE")
                         {
@@ -1078,6 +1082,7 @@ namespace asmr.one
                         {
                             var work = new Work(this);
                             work.source_id = id;
+                            work.create_date = create_date;
                             work.r = work_object.Value<bool>("nsfw");
                             if (!work.r)//忽略全年龄作品
                                 continue;
@@ -1120,7 +1125,7 @@ namespace asmr.one
                     works.Add(pair.Key, pair.Value);
                     works_by_rj.Add(pair.Value.RJ, pair.Value);
                 }
-                last_source_id = new_last_source_id;
+                last_create_date = new_last_create_date;
                 AdvanceCursor();
                 Console.WriteLine("Fetch Work List Done Added:{0} Total:{1}/{2}", new_works.Count, works.Count, total_count);
             }
