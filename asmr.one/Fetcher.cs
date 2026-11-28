@@ -298,6 +298,8 @@ namespace asmr.one
         {
             return works.Values
                 .Where(work => work.create_date >= cursor && !work.source_unavailable)
+                .OrderBy(work => work.create_date)
+                .ThenBy(work => work.source_id)
                 .Cast<BaseWork>()
                 .ToList();
         }
